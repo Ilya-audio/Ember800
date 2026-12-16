@@ -8,22 +8,28 @@
  * and others, GNOME with the AppIndicator extension) and its menu protocol
  * com.canonical.dbusmenu, over sd-bus (see sdbus.h).
  *
- * The state comes from GET http://127.0.0.1:PORT/status of ember800d every
- * two seconds: the service always answers on 127.0.0.1 (net_listen). The
- * port, mode and token are read from the service's own files in
- * ~/.config/ember800, so the tray follows "ember800-setup --lan" and
- * "--local" by itself. */
+ * The state comes over the WebSocket ws://127.0.0.1:PORT/watch of ember800d,
+ * kept open: the service sends it at once and on every change, so a click
+ * on the page or a Fireface switched off shows here right away. The
+ * /watch socket only watches: it takes no control slot and reads no
+ * meters. Every two seconds the tray only checks that it is still
+ * connected (or connects, when the service comes up). The service always
+ * answers on 127.0.0.1 (net_listen). The port, mode and token are read
+ * from the service's own files in ~/.config/ember800, so the tray follows
+ * "ember800-setup --lan" and "--local" by itself. */
 #include "sdbus.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -119,32 +125,22 @@ static void read_config(int port_override)
     }
 }
 
-/* ---------- polling the service ---------- */
+/* ---------- the service's status ---------- */
 
-/* GET /status into buf; returns the body or NULL when the service doesn't answer */
-static char *http_status(char *buf, size_t len)
+/* A socket to the service on 127.0.0.1; -1 when it doesn't answer. The
+ * timeouts only matter for the handshake: afterwards we read when poll()
+ * says there is data. */
+static int connect_service(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return NULL;
+    if (fd < 0) return -1;
     struct timeval tv = { 1, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { close(fd); return NULL; }
-
-    char req[256];
-    int n = snprintf(req, sizeof req, "GET /status%s%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n",
-                     token[0] ? "?token=" : "", token, port);
-    if (write(fd, req, (size_t)n) != n) { close(fd); return NULL; }
-    size_t got = 0;
-    ssize_t r;
-    while (got + 1 < len && (r = read(fd, buf + got, len - 1 - got)) > 0) got += (size_t)r;
-    close(fd);
-    buf[got] = 0;
-    if (strncmp(buf, "HTTP/1.1 200", 12) != 0) return NULL;
-    char *body = strstr(buf, "\r\n\r\n");
-    return body ? body + 4 : NULL;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { close(fd); return -1; }
+    return fd;
 }
 
 static long json_num(const char *j, const char *key)
@@ -177,13 +173,12 @@ static void fmt_rate(long hz, char *out, size_t len)
     else snprintf(out, len, "%ld kHz", hz / 1000);
 }
 
-/* Polls once; returns true when the state or its text changed */
-static bool poll_service(int port_override)
+/* Take a status message of the service ({"t":"status",...}); j == NULL:
+ * no service. Returns true when the state or its text changed. */
+static bool apply_status(const char *j)
 {
-    char buf[2048], text[200];
+    char text[200];
     int st;
-    read_config(port_override);
-    const char *j = http_status(buf, sizeof buf);
     if (!j) {
         st = ST_OFF;
         snprintf(text, sizeof text, "Service not running");
@@ -205,6 +200,132 @@ static bool poll_service(int port_override)
     state = st;
     snprintf(status_text, sizeof status_text, "%s", text);
     return changed;
+}
+
+/* WebSocket /watch of ember800d, kept open: the service sends its status
+ * at once and then on every change (and once a second while the
+ * Fireface is connected). It is a watch-only socket: it takes no control
+ * slot, so the mixer page works as usual. */
+static int ws_fd = -1;
+static int ws_port;                     /* the port we are connected to */
+static unsigned char ws_in[16384];      /* received, not parsed yet */
+static size_t ws_len;
+
+/* Handshake on an open socket; anything after the reply (the first
+ * messages) stays in ws_in. */
+static bool ws_handshake(int fd)
+{
+    unsigned char key[16];
+    if (getrandom(key, sizeof key, 0) != sizeof key) return false;
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char k64[25];
+    for (int i = 0, o = 0; i < 16; i += 3) {
+        unsigned v = key[i] << 16 | (i + 1 < 16 ? key[i + 1] << 8 : 0) | (i + 2 < 16 ? key[i + 2] : 0);
+        k64[o++] = b64[v >> 18 & 63]; k64[o++] = b64[v >> 12 & 63];
+        k64[o++] = i + 1 < 16 ? b64[v >> 6 & 63] : '=';
+        k64[o++] = i + 2 < 16 ? b64[v & 63] : '=';
+        k64[o] = 0;
+    }
+    char req[512];
+    int n = snprintf(req, sizeof req,
+                     "GET /watch%s%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                     token[0] ? "?token=" : "", token, port, k64);
+    if (write(fd, req, (size_t)n) != n) return false;
+    char buf[2048];
+    size_t got = 0;
+    ssize_t r;
+    char *end = NULL;
+    while (got < sizeof buf - 1 && (r = read(fd, buf + got, sizeof buf - 1 - got)) > 0) {
+        got += (size_t)r;
+        buf[got] = 0;
+        if ((end = strstr(buf, "\r\n\r\n"))) break;
+    }
+    if (!end || got < 12 || strncmp(buf, "HTTP/1.1 101", 12) != 0) return false;
+    end += 4;
+    ws_len = got - (size_t)(end - buf);
+    memcpy(ws_in, end, ws_len);
+    return true;
+}
+
+static void ws_drop(void)
+{
+    if (ws_fd >= 0) close(ws_fd);
+    ws_fd = -1;
+    ws_len = 0;
+}
+
+static bool ws_connect(void)
+{
+    int fd = connect_service();
+    if (fd < 0) return false;
+    if (!ws_handshake(fd)) { close(fd); return false; }
+    ws_fd = fd;
+    ws_port = port;
+    return true;
+}
+
+/* A frame to the service, masked as RFC 6455 wants from a client. Used
+ * for the pong: the service pings after 10 s of silence and drops a peer
+ * that never answers. */
+static bool ws_send(int op, const unsigned char *data, size_t len)
+{
+    if (len > 125) return false;
+    unsigned char frame[2 + 4 + 125], mask[4];
+    if (getrandom(mask, sizeof mask, 0) != sizeof mask) return false;
+    frame[0] = (unsigned char)(0x80 | op);  /* final frame */
+    frame[1] = (unsigned char)(0x80 | len);
+    memcpy(frame + 2, mask, 4);
+    for (size_t i = 0; i < len; i++) frame[6 + i] = data[i] ^ mask[i & 3];
+    return write(ws_fd, frame, 6 + len) == (ssize_t)(6 + len);
+}
+
+/* Parse the frames received (unmasked from the service); true when the
+ * status changed. A bad frame or a close: drop, status "no service". */
+static bool ws_parse(void)
+{
+    bool changed = false;
+    while (ws_fd >= 0 && ws_len >= 2) {
+        int op = ws_in[0] & 0x0f;
+        size_t len = ws_in[1] & 0x7f, at = 2;
+        if (len == 126) {
+            if (ws_len < 4) break;
+            len = (size_t)ws_in[2] << 8 | ws_in[3];
+            at = 4;
+        } else if (len == 127) { ws_drop(); return apply_status(NULL) || changed; }
+        if (at + len > sizeof ws_in - 1) { ws_drop(); return apply_status(NULL) || changed; }
+        if (ws_len < at + len) break;
+        char *text = (char *)ws_in + at;
+        char keep = text[len];
+        text[len] = 0;
+        if (op == 1 && strstr(text, "\"t\":\"status\"")) changed = apply_status(text) || changed;
+        else if (op == 9 && !ws_send(10, (unsigned char *)text, len)) { ws_drop(); return apply_status(NULL) || changed; }
+        else if (op == 8) { ws_drop(); return apply_status(NULL) || changed; }
+        text[len] = keep;
+        memmove(ws_in, ws_in + at + len, ws_len - at - len);
+        ws_len -= at + len;
+    }
+    return changed;
+}
+
+/* Read what has come and parse it. The connection broke: no service. */
+static bool ws_pump(void)
+{
+    ssize_t r = read(ws_fd, ws_in + ws_len, sizeof ws_in - 1 - ws_len);
+    if (r <= 0) { ws_drop(); return apply_status(NULL); }
+    ws_len += (size_t)r;
+    return ws_parse();
+}
+
+/* Every 2 s: no connection — connect (the service sends its status at
+ * once); the service's port changed — reconnect. True: status changed. */
+static bool check_service(int port_override)
+{
+    read_config(port_override);
+    if (ws_fd >= 0 && ws_port != port) ws_drop();
+    if (ws_fd >= 0) return false;
+    if (ws_connect()) return ws_parse();
+    return apply_status(NULL);
 }
 
 /* ---------- actions ---------- */
@@ -589,6 +710,15 @@ static int on_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *err
 
 static void on_signal(int s) { (void)s; quit = 1; }
 
+/* Tell the tray host what changed: the icon only when the state did, the
+ * tooltip and the menu (its first line is the status text) always. */
+static void emit_changes(sd_bus *bus, int was)
+{
+    if (state != was) sd_bus_emit_signal(bus, ITEM_PATH, SNI_IFACE, "NewIcon", "");
+    sd_bus_emit_signal(bus, ITEM_PATH, SNI_IFACE, "NewToolTip", "");
+    sd_bus_emit_signal(bus, MENU_PATH, MENU_IFACE, "LayoutUpdated", "ui", ++menu_rev, 0);
+}
+
 static long long now_ms(void)
 {
     struct timespec t;
@@ -638,26 +768,39 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    poll_service(port_override);
+    check_service(port_override);
     register_item(bus);
     long long next = now_ms() + POLL_MS;
 
+    /* Waits on both at once: D-Bus (menu, clicks) and the service's socket
+     * (status). */
     while (!quit) {
+        int was = state;
+        bool changed = false;
         while ((r = sd_bus_process(bus, NULL)) > 0 && !quit) ;
         if (r < 0) { fprintf(stderr, "ember800-tray: D-Bus: %s\n", strerror(-r)); break; }
         long long t = now_ms();
-        if (t >= next) {
-            int was = state;
-            if (poll_service(port_override)) {
-                if (state != was) sd_bus_emit_signal(bus, ITEM_PATH, SNI_IFACE, "NewIcon", "");
-                sd_bus_emit_signal(bus, ITEM_PATH, SNI_IFACE, "NewToolTip", "");
-                sd_bus_emit_signal(bus, MENU_PATH, MENU_IFACE, "LayoutUpdated", "ui", ++menu_rev, 0);
-            }
-            next = t + POLL_MS;
-            continue;
+        if (t >= next) { changed = check_service(port_override); next = t + POLL_MS; }
+        if (changed) emit_changes(bus, was);
+
+        struct pollfd p[2] = { { .fd = sd_bus_get_fd(bus), .events = (short)sd_bus_get_events(bus) },
+                               { .fd = ws_fd, .events = POLLIN } };
+        long long wait = next - now_ms();
+        uint64_t bt;
+        if (sd_bus_get_timeout(bus, &bt) >= 0 && bt != UINT64_MAX) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            long long bw = ((long long)bt - (ts.tv_sec * 1000000LL + ts.tv_nsec / 1000) + 999) / 1000;
+            if (bw < wait) wait = bw;
         }
-        sd_bus_wait(bus, (uint64_t)(next - t) * 1000);
+        if (wait < 0) wait = 0;
+        if (poll(p, ws_fd >= 0 ? 2 : 1, (int)wait) < 0 && errno != EINTR) break;
+        if (ws_fd >= 0 && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            was = state;
+            if (ws_pump()) emit_changes(bus, was);
+        }
     }
+    ws_drop();
     sd_bus_flush_close_unref(bus);
     return 0;
 }

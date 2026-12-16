@@ -180,6 +180,7 @@ static void broadcast_status(void)
     struct sbuf b = { 0 };
     put_status(&b);
     send_buf(NULL, &b);
+    if (!b.failed && b.p) net_ws_notify(b.p, b.len);   /* and the tray icons */
     sb_free(&b);
 }
 
@@ -550,16 +551,27 @@ static void on_http(struct net_client *c, const struct net_request *r, void *use
 static bool on_ws_accept(struct net_client *c, const struct net_request *r, void *user)
 {
     (void)user;
-    if (strcmp(r->path, "/ws") != 0 || !token_ok(r->query) || !origin_ok(r) || !host_ok(r)) {
+    const bool watch = strcmp(r->path, "/watch") == 0;
+    if ((strcmp(r->path, "/ws") != 0 && !watch) || !token_ok(r->query) || !origin_ok(r) || !host_ok(r)) {
         logf_("refused WebSocket from %s (host \"%s\", origin \"%s\")", net_client_addr(c), r->host, r->origin);
         return false;
     }
+    /* /watch: the tray icon. Only the status, sent on every change; no
+     * control slot taken, no meters read for it. */
+    if (watch) net_ws_set_watch(c);
     return true;
 }
 
 static void on_ws_open(struct net_client *c, void *user)
 {
     (void)user;
+    if (net_ws_is_watch(c)) {
+        struct sbuf b = { 0 };
+        put_status(&b);
+        if (!b.failed && b.p) net_ws_send(c, b.p, b.len);
+        sb_free(&b);
+        return;
+    }
     if (controller && controller != c) {
         char text[160];
         snprintf(text, sizeof text, "{\"t\":\"busy\",\"by\":\"%s\"}", net_client_addr(controller));
@@ -737,7 +749,8 @@ int main(int argc, char **argv)
             if (connected) {
                 /* also notices a unit that went away */
                 struct ff800_status st;
-                if (dev_ok(ff800_read_status(&dev, &st)) && net_ws_count() > 0) broadcast_status();
+                if (dev_ok(ff800_read_status(&dev, &st)) && (net_ws_count() > 0 || net_ws_watch_count() > 0))
+                    broadcast_status();
             }
         }
         if (t_save && t >= t_save) save_now();

@@ -33,6 +33,9 @@ int sd_bus_match_signal(sd_bus *bus, sd_bus_slot **ret, const char *sender, cons
                         sd_bus_message_handler_t callback, void *userdata);
 int sd_bus_process(sd_bus *bus, sd_bus_message **ret);
 int sd_bus_wait(sd_bus *bus, uint64_t timeout_usec);
+int sd_bus_get_fd(sd_bus *bus);
+int sd_bus_get_events(sd_bus *bus);
+int sd_bus_get_timeout(sd_bus *bus, uint64_t *timeout_usec);
 int sd_bus_call_method(sd_bus *bus, const char *destination, const char *path,
                        const char *interface, const char *member, sd_bus_error *ret_error,
                        sd_bus_message **reply, const char *types, ...);

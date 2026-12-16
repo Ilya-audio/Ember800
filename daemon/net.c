@@ -40,6 +40,7 @@ struct net_client {
     double since;        /* accepted (HTTP), or became CLOSING */
     double last_rx;      /* WebSocket: last data from the peer */
     bool pinged;
+    bool watch;          /* WebSocket that only watches (the tray): see net_ws_set_watch */
 };
 
 static int g_listen = -1;
@@ -306,7 +307,7 @@ void net_ws_broadcast(const char *text, size_t len, struct net_client *skip, boo
 {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         struct net_client *c = g_clients[i];
-        if (!c || c == skip || c->state != ST_WS) continue;
+        if (!c || c == skip || c->state != ST_WS || c->watch) continue;
         if (droppable && c->out.len > DROP_QUEUE) continue;
         ws_frame(c, 1, text, len);
     }
@@ -315,8 +316,26 @@ void net_ws_broadcast(const char *text, size_t len, struct net_client *skip, boo
 int net_ws_count(void)
 {
     int n = 0;
-    for (int i = 0; i < MAX_CLIENTS; i++) if (g_clients[i] && g_clients[i]->state == ST_WS) n++;
+    for (int i = 0; i < MAX_CLIENTS; i++) if (g_clients[i] && g_clients[i]->state == ST_WS && !g_clients[i]->watch) n++;
     return n;
+}
+
+void net_ws_set_watch(struct net_client *c) { c->watch = true; }
+bool net_ws_is_watch(const struct net_client *c) { return c->watch; }
+
+int net_ws_watch_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++) if (g_clients[i] && g_clients[i]->state == ST_WS && g_clients[i]->watch) n++;
+    return n;
+}
+
+void net_ws_notify(const char *text, size_t len)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        struct net_client *c = g_clients[i];
+        if (c && c->state == ST_WS && c->watch && c->out.len <= DROP_QUEUE) ws_frame(c, 1, text, len);
+    }
 }
 
 /* ---------- HTTP request ---------- */

@@ -52,8 +52,14 @@ void net_http_reply(struct net_client *c, int status, const char *content_type,
  * `skip`, may be NULL). Clients whose send queue is already long are
  * skipped when `droppable` (meters): a slow phone must not pile up. */
 void net_ws_send(struct net_client *c, const char *text, size_t len);
+/* Watchers (the tray icon): mark a client in ws_accept. Broadcasts and
+ * net_ws_count leave them out; net_ws_notify reaches only them. */
 void net_ws_broadcast(const char *text, size_t len, struct net_client *skip, bool droppable);
 int  net_ws_count(void);
+void net_ws_set_watch(struct net_client *c);
+bool net_ws_is_watch(const struct net_client *c);
+int  net_ws_watch_count(void);
+void net_ws_notify(const char *text, size_t len);
 /* Close a WebSocket from our side (no ws_close callback follows). */
 void net_ws_close(struct net_client *c);
 
